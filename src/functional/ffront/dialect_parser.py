@@ -152,6 +152,17 @@ class DialectParser(ast.NodeVisitor, Generic[DialectRootT]):
             assert err.lineno or not err.end_lineno
             assert err.offset or not err.end_offset
 
+            if err.offset:
+                # TODO: should we adjust to undo dedenting?
+                ...
+            if err.end_offset:
+                # TODO: should we adjust to undo dedenting?
+                ...
+
+            if err.text:
+                # TODO: should we adjust to undo dedenting?
+                ...
+
             if not err.text:
 
                 if err.lineno:

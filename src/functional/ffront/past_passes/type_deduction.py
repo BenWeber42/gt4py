@@ -88,6 +88,9 @@ class ProgramTypeDeduction(traits.VisitorWithSymbolTableTrait, NodeTranslator):
                     f"{new_kwargs['out'].type}."
                 )
         except GTTypeError as ex:
+            # FIXME(error-location-consistency): This is a very strange pattern...
+            # We catch the exceptions which we raised a few lines above? 🧐
+            # So that we can add location information?
             raise ProgramTypeError.from_past_node(
                 node, msg=f"Invalid call to `{node.func.id}`."
             ) from ex
@@ -110,6 +113,8 @@ class ProgramTypeDeduction(traits.VisitorWithSymbolTableTrait, NodeTranslator):
         return past.Name(id=node.id, type=symtable[node.id].type, location=node.location)
 
 
+# FIXME(error-location-consistency): here we have all source location information, but this is not a `SyntaxError`?!
+# We even have all location attributes with the same names as `SyntaxError` 🤔
 class ProgramTypeError(GTTypeError):
     """Exception for problematic type deductions that originate in user code."""
 

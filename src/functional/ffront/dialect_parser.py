@@ -82,6 +82,9 @@ class DialectSyntaxError(common.GTSyntaxError):
         filename: Optional[str] = None,
         text: Optional[str] = None,
     ):
+        # FIXME(error-location-consistency): not all `ast.AST` have location info...
+        # See: https://docs.python.org/3/library/ast.html#ast.AST.lineno
+        # and also `attributes` of the grammar.
         return cls(
             msg,
             lineno=node.lineno,

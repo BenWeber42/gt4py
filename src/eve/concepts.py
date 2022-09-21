@@ -79,6 +79,9 @@ class SourceLocation:
             )
         if source is None:
             source = f"<ast.{type(ast_node).__name__} at 0x{id(ast_node):x}>"
+        # FIXME(error-location-consistency): `SourceLocation` uses a different location scheme
+        # than python's `ast.AST` (it uses `SyntaxError` _convention_).
+        # Also, different attributes names are used (neither `SyntaxError` nor `ast.AST` naming).
         return cls(
             ast_node.lineno,
             ast_node.col_offset + 1,

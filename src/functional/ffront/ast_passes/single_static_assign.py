@@ -109,11 +109,38 @@ class SingleStaticAssignPass(ast.NodeTransformer):
         # For practical purposes, this is sufficient, but really not general at all.
         # However, the algorithm was never intended to be general.
 
-        pre_assigns: list[ast.stmt] = [
-            _make_assign(arg.arg, arg.arg, arg) for arg in node.args.args
-        ]
-        # This forces versioning for parameters which is required for if-stmt support
-        node.body = pre_assigns + node.body
+        if node.args.args:
+
+            assign_targets = []
+            assign_values = []
+
+            for arg in node.args.args:
+                assign_targets.append(ast.Name(id=arg.arg, ctx=ast.Store()))
+                assign_values.append(ast.Name(id=arg.arg, ctx=ast.Load()))
+                for child in ast.walk(assign_targets[-1]):
+                    ast.copy_location(child, arg)
+                for child in ast.walk(assign_values[-1]):
+                    ast.copy_location(child, arg)
+
+            if 1 < len(node.args.args):
+                pre_assign: ast.stmt = ast.Assign(
+                    targets=[ast.Tuple(elts=assign_targets, ctx=ast.Store())],
+                    value=ast.Tuple(elts=assign_values, ctx=ast.Load()),
+                )
+            else:
+                pre_assign = ast.Assign(
+                    targets=assign_targets,
+                    value=assign_values[0],
+                )
+
+            for child in ast.walk(pre_assign):
+                # we can't use the location information of `node.args`, because
+                # `ast.copy_location` doesn't work for `ast.arguments`.
+                ast.copy_location(child, node)
+
+            # This forces versioning for parameters which is required for if-stmt support
+            node.body = [pre_assign] + node.body
+
         node.body = [self.visit(stmt) for stmt in node.body]
 
         return node

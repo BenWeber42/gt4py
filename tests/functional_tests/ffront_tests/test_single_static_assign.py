@@ -18,11 +18,19 @@
 import ast
 import textwrap
 
+from functional.ffront.ast_passes.fix_missing_locations import FixMissingLocations
 from functional.ffront.ast_passes.single_static_assign import SingleStaticAssignPass
 
 
 def ssaify_string(code: str) -> ast.AST:
-    return SingleStaticAssignPass.apply(ast.parse(textwrap.dedent(code)))
+    code_ast = ast.parse(textwrap.dedent(code))
+    # `code_ast` doesn't contain location info, so we have to fix it:
+    code_ast.lineno = 1
+    code_ast.col_offset = 0
+    code_ast.end_lineno = 999
+    code_ast.end_col_offset = 999
+    code_ast = FixMissingLocations.apply(code_ast)
+    return SingleStaticAssignPass.apply(code_ast)
 
 
 def test_sequence():

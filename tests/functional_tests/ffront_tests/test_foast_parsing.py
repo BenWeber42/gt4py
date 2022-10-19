@@ -284,3 +284,17 @@ def test_empty_dims_type():
         match=r"Annotated return type does not match deduced return type",
     ):
         _ = FieldOperatorParser.apply_to_function(empty_dims)
+
+
+def test_pos_only_arg():
+    def pos_only_arg(x: float, /) -> float:
+        return x
+
+    _ = FieldOperatorParser.apply_to_function(pos_only_arg)
+
+
+def test_kw_only_arg():
+    def kw_only_arg(*, x: float) -> float:
+        return x
+
+    _ = FieldOperatorParser.apply_to_function(kw_only_arg)

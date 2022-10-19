@@ -284,3 +284,11 @@ def test_empty_dims_type():
         match=r"Annotated return type does not match deduced return type",
     ):
         _ = FieldOperatorParser.apply_to_function(empty_dims)
+
+
+def test_empty_assign():
+    def empty_assign() -> float:
+        x: float
+        return 1.0
+
+    _ = FieldOperatorParser.apply_to_function(empty_assign)

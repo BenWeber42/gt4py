@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import warnings
 from typing import Final, Iterable, Optional, Sequence, TypeAlias
+import ast as pyast
 
 import dace
 import sympy
@@ -24,6 +25,18 @@ from gt4py.next.program_processors.runners.dace import (
 )
 
 
+UnstructuredInlineSpec: TypeAlias = tuple[
+    dace_nodes.MapExit,
+    dace_nodes.AccessNode,
+    dace_nodes.MapEntry, # consumer map entry
+    dace_nodes.MapEntry, # inner map entry (can be different if inlining inside a _neighbor map_)
+    dace_sbs.Range,
+    dict[str, dace_sym.SymbolicType],
+    dace.Memlet, # the memlet for the unstructured index array
+    dace_nodes.Tasklet, # the deref tasklet
+    dace_nodes.AccessNode, # the target/output access node of the original deref tasklet
+    str, # subscript used for indexing into the produced array
+]
 InlineSpec: TypeAlias = tuple[
     dace_nodes.MapExit,
     dace_nodes.AccessNode,
@@ -73,6 +86,131 @@ def inline_dataflow_into_map(
         nodes_to_inline=extracted_information[0],
         inline_spec=extracted_information[1],
     )
+
+
+def inline_unstructured_dataflow_into_map(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+) -> Optional[dace_nodes.NestedSDFG]:
+
+    extracted_information = find_unstructured_nodes_to_inline(sdfg, state, edge)
+    if extracted_information is None:
+        return None
+
+    return perform_dataflow_unstructured_inlining(
+        sdfg=sdfg,
+        state=state,
+        edge=edge,
+        nodes_to_inline=extracted_information[0],
+        inline_spec=extracted_information[1],
+    )
+
+
+def perform_dataflow_unstructured_inlining(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    nodes_to_inline: OrderedSet[dace_nodes.Node],
+    inline_spec: UnstructuredInlineSpec,
+) -> Optional[tuple[dace_nodes.NestedSDFG, dace_nodes.AccessNode]]:
+    """Performs the second step, i.e. the actual inlining, of the dataflow.
+
+    The function will use the information of `nodes_to_inline` and `inline_spec`,
+    which was computed by `find_nodes_to_inline()`, to perform the inlining. The
+    inlining essentially works by creating a nested SDFG inside the Map, where `edge`
+    is located and replicate the dataflow into it. The function will also create an
+    AccessNode that is used as output of the nested SDFG. Furthermore, the function
+    will adjust all dataflow, that was going through `edge` such that it will pass
+    through that AccessNode. As a final step the Memlet path of `edge` will be removed.
+
+    Returns:
+        The function returns two values. First it will return the nested SDFG that
+        contains the dataflow needed for the computation. The second value is an
+        AccessNode that is used as output of the nested SDFG.
+
+    Args:
+        sdfg: The SDFG on which we operate.
+        state: The state in which `edge` is located.
+        edge: The `edge` whose dataflow should be inlined.
+        nodes_to_inline: The set of nodes that create the dataflow that is needed.
+            This is the first return value of `find_nodes_to_inline()`.
+        inline_spec: Auxiliary information how the inlining has to happen. This is
+            the second return value of `find_nodes_to_inline()`.
+    """
+    (
+        first_map_exit,
+        intermediate_node,
+        second_map_entry,
+        second_inner_map_entry,
+        exchange_subset,
+        first_map_param_mapping,
+        index_edge,
+        deref_tlet,
+        deref_target_access_node,
+        subscript,
+    ) = inline_spec
+    assert len(nodes_to_inline) > 0
+    nsdfg, input_node_map, output_name = _populate_nested_sdfg(
+        sdfg=sdfg,
+        state=state,
+        nodes_to_replicate=nodes_to_inline,
+        first_map_exit=first_map_exit,
+        exchange_subset=exchange_subset,
+        intermediate_node=intermediate_node,
+    )
+
+    unstructured_index_root_access = state.memlet_tree(index_edge).root().edge.src
+    assert isinstance(unstructured_index_root_access, dace_nodes.AccessNode)
+    # FIXME(benweb): we should probably check that the root access is from outside the map
+    input_node_map[index_edge.data.data] = unstructured_index_root_access
+
+    assert nsdfg.num_states() == 1
+    # breakpoint()
+    unstructured_index_state = nsdfg.add_state_before(
+        nsdfg.start_block,
+        is_start_block=True,
+        assignments=first_map_param_mapping,
+        # assignments=second_map_entry,
+        # assignments={"i": f"{index_edge.data.data}[{index_edge.data.subset}]"},
+    )
+    # breakpoint()
+
+    unstructured_index_root_data = unstructured_index_root_access.data
+    unstructured_index_root_data_descr = sdfg.arrays[unstructured_index_root_data].clone()
+    if unstructured_index_root_data not in nsdfg.arrays:
+        nsdfg.add_datadesc(unstructured_index_root_data, unstructured_index_root_data_descr)
+
+    # unstructured_index_state.add_access(unstructured_index_root_data)
+    #
+    # consumed_index_array_name, consumed_index_array = nsdfg.add_array(
+    #     f"consumed_{unstructured_index_root_data}",
+    #     (1,),
+    #     unstructured_index_root_data_descr.dtype,
+    #     storage=dace.dtypes.StorageType.Register,
+    #     # transient=True, # FIXME(benweb): is this correct? won't it be removed by dead dataflow elimination?
+    # )
+    # unstructured_index_state.add_access(consumed_index_array_name)
+
+    # breakpoint()
+    # nsdfg.view()
+
+    x = _unstructured_insert_nested_sdfg(
+        sdfg=sdfg,
+        state=state,
+        edge_to_replace=edge,
+        second_map_entry=second_map_entry,
+        second_inner_map_entry=second_inner_map_entry,
+        nsdfg=nsdfg,
+        input_node_map=input_node_map,
+        output_name=output_name,
+        deref_tlet=deref_tlet,
+        outer_output_node=deref_target_access_node,
+        # first_map_param_mapping=first_map_param_mapping,
+        intermediate_node=intermediate_node,
+    )
+    # sdfg.view()
+    return x
 
 
 def perform_dataflow_inlining(
@@ -345,6 +483,415 @@ def find_nodes_to_inline(
     )
 
 
+def find_unstructured_nodes_to_inline(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+) -> Optional[tuple[OrderedSet[dace_nodes.Node], UnstructuredInlineSpec]]:
+    """First step of dataflow inlining, computing the inline specification.
+
+    The inline specification describes how the inlining of dataflow has to be done.
+    The values computed by this function must be passed to `perform_dataflow_inlining()`
+    for actually inlining dataflow.
+    The function will analyze how a read through `edge` can be replaced by direct
+    computations. If this is not possible then the function returns `None`.
+
+    Currently the following restrictions (not exhaustive) are imposed on the dataflow:
+    - `edge` must be an outgoing edge of a top level MapEntry.
+    - The generating dataflow, i.e. the one that is inlined, must be inside a Map.
+    - The intermediate between the two Maps can only have one producer, i.e. incoming
+        degree of 1. Note that in GT4Py this means that there is no other AccessNode
+        that refers to the same data with an incoming edge.
+    - All data dependencies must be met. This means that `edge` can only consume data
+        that is generated by a single iteration of the first data.
+
+    Return:
+        The function returns two values. The first is a `set` that contains all nodes
+        that have to be inlined (the two Map nodes of the generating Map are not
+        included). The second value are auxiliary data for the inlining in an
+        unspecified format.
+
+    Args:
+        sdfg: The SDFG on which we operate.
+        state: The state in which `edge` is located.
+        edge: The `edge` whose dataflow should be inlined.
+    """
+    scope_dict = state.scope_dict()
+
+    # Must be connected to a top level MapEntry.
+    if not isinstance(edge.src, dace_nodes.MapEntry):
+        return None
+    second_map_entry: dace_nodes.MapEntry = edge.src
+    if scope_dict[edge.src] is not None:
+        return None
+
+    # Check the Memlet.
+    if edge.data.get_src_subset(edge, state) is None:
+        return None
+    if edge.data.wcr is not None:
+        return None
+
+    # FIXME(benweb): Is it really ok not to impose restrictions on `edge.data.src_subset`?
+    # Generally, we can allow large ranges in the memlet, because the indirection might have a large _index space_.
+    # However, we have to be careful, if, e.g., the subset could change the _index space_. 🤔
+    # Maybe, we should just require that the full range is always used in the consumer, and
+    # check the various relevant memlets between the producer/consumer nodes (including inside the maps).
+    # See commented-out code from structured inlining below...
+
+    # # We require that every access in the edge is either a literal digit, such as
+    # #  `1` but also `1:3` or that exactly one symbol that is also map parameter is
+    # #  used to do the index. Note that this does allow accesses such as
+    # #  `a[map_index:(map_index + 4)]` but not accesses such as `a[map_index:(map_index + symb)]`
+    # #  or `a[some_other_symbol]`. Furthermore, we require that all parameters of the
+    # #  second Map are used for the access (exception see below). These rule are used
+    # #  to ensure that one iteration of the first Map is enough to satisfy all data
+    # #  dependencies of the second Map.
+    # avail_second_map_param = {param for param in second_map_entry.map.params}
+    # literal_index_access_dims: list[int] = []
+    # for dim, (start, stop, step) in enumerate(edge.data.src_subset):
+    #     if (step != 1) == True:  # noqa: E712 [true-false-comparison]  # SymPy comparison
+    #         return None
+    #
+    #     # NOTE(benweb): modified here compared to the original version
+    #
+    #     if not gtx_dace_utils.is_compile_time_size(start):
+    #         return None
+    #     # The start index is a digit, we require that the end is also a digit.
+    #     if not gtx_dace_utils.is_compile_time_size(stop):
+    #         return None
+    #
+    #     # There is an access done using a literal.
+    #     literal_index_access_dims.append(dim)
+    #
+    #     else:
+    #         # The start index is a symbol. We require that it is an unused parameter
+    #         #  and that the stop is also that parameter.
+    #         start_symbols = {str(sym) for sym in start.free_symbols}
+    #         if len(start_symbols) != 1:
+    #             return None
+    #         elif start_symbols.issubset(avail_second_map_param):
+    #             stop_symbols = {str(sym) for sym in stop.free_symbols}
+    #             if start_symbols != stop_symbols:
+    #                 return None
+    #             avail_second_map_param.remove(next(iter(start_symbols)))
+    #
+    # # Usually we require that all parameters of the second Map are used for the
+    # #  access. The main reason is to prevent some slicing, i.e. to ensure that
+    # #  the access is not done later. However, this prevents the second Map to read
+    # #  from a Map that has less dimensions. Thus as an exception we allow that case
+    # #  if all accesses are done using parameters, then not all of them have
+    # #  to be used.
+    # if (len(literal_index_access_dims) != 0) and (len(avail_second_map_param) == 0):
+    #     return None
+
+    # We restrict the destination nodes to Taklets and AccessNodes because these node
+    #  types are simple to modify. However, even the Tasklet could be hard to handle,
+    #  in some cases (such as `deref` Tasklets).
+    # TODO(phimuell): Allow more node types, especially NestedSDFGs in certain cases.
+    # FIXME(benweb): add support for map
+    # FIXME(benweb): a `memlet_tree` seems overly aggressive, maybe just limit to `edge`
+    # directly going into one of the supported nodes...
+    for leave_edge in state.memlet_tree(edge).leaves():
+        if not isinstance(leave_edge.dst, (dace_nodes.AccessNode, dace_nodes.Tasklet)):
+            print(f"{sdfg.name}: Failed unstructured inlining because of unsupported node type in consumer '{type(leave_edge.dst)}'!")
+            return None
+
+    # There must be an intermediate that is only generated by a single source.
+    intermediate_node: dace_nodes.Node = next(
+        iter(state.in_edges_by_connector(edge.src, "IN_" + edge.src_conn[4:]))
+    ).src
+    if not isinstance(intermediate_node, dace_nodes.AccessNode):
+        return None
+    if state.in_degree(intermediate_node) != 1:
+        return None
+    # NOTE(benweb): maybe allow other consumers and add a flag for it
+    if state.out_degree(intermediate_node) != 1:
+        return None
+
+    # The producer must be a Map.
+    producing_edge = next(iter(state.in_edges(intermediate_node)))
+    if not isinstance(producing_edge.src, dace_nodes.MapExit):
+        return None
+    first_map_exit: dace_nodes.MapExit = producing_edge.src
+
+    # Dynamic Map ranges are not yet supported.
+    # TODO(phimuell): Lift this restriction.
+    first_map_entry: dace_nodes.MapEntry = state.entry_node(first_map_exit)
+    if any(
+        iedge.dst_conn is None or (not iedge.dst_conn.startswith("IN_"))
+        for iedge in state.in_edges(first_map_entry)
+    ):
+        return None
+
+    # NOTE: On an `OUT_` connector of a MapExit node multiple edges can converge,
+    #   we can not handle that thus we have to restrict that case.
+    writing_edges = [
+        iedge
+        for iedge in state.in_edges_by_connector(
+            first_map_exit, "IN_" + producing_edge.src_conn[4:]
+        )
+    ]
+    if len(writing_edges) != 1:
+        return None
+
+    second_inner_map = second_map = edge.src
+
+    deref_tlet = edge.dst
+
+    # the deref tasklet can be inside a map:
+    if isinstance(deref_tlet, dace_nodes.MapEntry):
+        second_inner_map = deref_tlet
+        map_edge = next(filter(
+            lambda e: edge.dst_conn.removeprefix("IN_") == e.src_conn.removeprefix("OUT_"),
+            state.out_edges(deref_tlet)
+        ))
+        if edge.data.subset != map_edge.data.subset:
+            assert False
+            return None
+        edge = map_edge
+        deref_tlet = map_edge.dst
+
+    if not isinstance(deref_tlet, dace.nodes.Tasklet):
+        return None
+
+    # deref tasklet only has one output and it's an access node
+    out_edges = state.out_edges(deref_tlet)
+    if 1 != len(out_edges):
+        return None
+    deref_target = out_edges[0].dst
+    # TODO(benweb): should also check that it's actually an access node of a scalar
+    if not isinstance(deref_target, dace_nodes.AccessNode):
+        return None
+
+    in_edges = state.in_edges(deref_tlet)
+    if 2 != len(in_edges):
+        return None
+    index_edge = in_edges[1] if in_edges[0] == edge else in_edges[0]
+
+    if deref_tlet.code.language != dace.Language.Python:
+        return None
+
+    match deref_tlet.code.code:
+        case [
+            pyast.Assign(
+                targets=[pyast.Name()],
+                value=pyast.Subscript(
+                    value=pyast.Name(id=edge.dst_conn),
+                    slice=pyast.expr() as deref_index,
+                ),
+            )
+        ]:
+            # FIXME(benweb): probably have to replace the connector with the memlet
+            if isinstance(deref_index, pyast.Tuple):
+                deref_index = tuple(map(pyast.unparse, deref_index.elts))
+            else:
+                deref_index = (pyast.unparse(deref_index),)
+        case _:
+            return None
+
+    first_map_param_mapping = _get_unstructured_first_map_parameter_to_second_map_mapping2(
+        state=state,
+        first_map=first_map_exit.map,
+        write_edge=writing_edges[0],
+        second_map=second_map.map,
+        read_edge=edge,
+        deref_indices=deref_index,
+        indices_edge=index_edge,
+    )
+
+    # Check the data dependencies. It is a little bit different compared to classical
+    #  MapFusionVertical, where the two iterations are coupled. Here the restriction
+    #  is that there exists _one_ iteration of the first Map that, generates the data
+    #  that _another_ iteration of the second Map needs. This is a much weaker restriction
+    #  but also harder to check. As a first approximation we look at the shape of the
+    #  data that is generated and consumed.
+    #  To avoid dynamic allocation we require that the exchange set has a constant size (1).
+    producer_subset = writing_edges[0].data.get_dst_subset(writing_edges[0], state)
+    producer_shape = producer_subset.size()
+    for pshp in producer_shape:
+        if not gtx_dace_utils.is_compile_time_size(pshp):
+            return None
+        # NOTE(benweb): we could technically allow more than one element to be produced in an iteration
+        if (1 == pshp) == True:  # noqa: E712 [true-false-comparison]  # SymPy comparison
+            continue
+        return None
+
+    # FIXME(benweb): not clear how to translate this, probably just require that the
+    # consumer uses the full range in its memlets until the deref operation/tasklet?
+
+    # If a dimension of the intermediate is accessed not by a Map parameter, we require
+    #  that that range is known at generation time, see above. In addition to that we
+    #  require that the range starts at zero. The only reason for that is that it makes
+    #  computing the correction offset much simpler.
+    # # TODO(phimuell): Allow non-zero start index for intermediate access.
+    # for literal_index_access_dim in literal_index_access_dims:
+    #     if producer_subset[literal_index_access_dim][0] != 0:
+    #         return None
+
+    # Collect all the nodes that give rise to the data.
+    generating_nodes = gtx_transformations.utils.find_upstream_nodes(
+        start=first_map_exit,
+        state=state,
+        start_connector="IN_" + producing_edge.src_conn[4:],
+        limit_node=state.entry_node(first_map_exit),
+    )
+    assert first_map_exit not in generating_nodes
+    assert state.entry_node(first_map_exit) not in generating_nodes
+    assert len(generating_nodes) >= 1
+
+    # For syntactical reasons we require that all outgoing edges of the nodes in
+    #  `generating_nodes` must lead to nodes that are also in that set, or go to
+    #  the MapExit node (in which case the outgoing edge must be `edge`). The only
+    #  exceptions are AccessNode. Technically we could also handle Tasklets, but
+    #  they would require a little bit more work in `_populated_nsdfg()`.
+    for generating_node in generating_nodes:
+        for oedge in state.out_edges(generating_node):
+            if oedge.dst is first_map_exit:
+                assert oedge is writing_edges[0]
+            elif oedge.dst not in generating_nodes:
+                if isinstance(oedge.src, dace_nodes.AccessNode) and (
+                    not gtx_transformations.utils.is_view(oedge.src, sdfg)
+                ):
+                    continue
+                return None
+
+    return (
+        generating_nodes,
+        (
+            first_map_exit,
+            intermediate_node,
+            second_map,
+            second_inner_map,
+            producer_shape,
+            first_map_param_mapping,
+            index_edge,
+            deref_tlet,
+            deref_target,
+            deref_index,
+        ),
+    )
+
+
+def _unstructured_insert_nested_sdfg(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    edge_to_replace: dace_graph.MultiConnectorEdge[dace.Memlet],
+    second_map_entry: dace_nodes.MapEntry,
+    second_inner_map_entry: dace_nodes.MapEntry,
+    nsdfg: dace.SDFG,
+    input_node_map: dict[str, dace_nodes.Node],
+    output_name: str,
+    deref_tlet: dace_nodes.AccessNode,
+    outer_output_node: dace_nodes.AccessNode,
+    # first_map_param_mapping: dict[str, dace_sym.SymbolicType],
+    intermediate_node: dace_nodes.AccessNode,
+) -> dace_nodes.NestedSDFG:
+    """Helper function for the `perform_dataflow_inlining()` step.
+
+    After `_populate_nested_sdfg()` has prepared the nested SDFG, this function
+    is used to insert it into the second Map scope and to rewire the internal
+    dataflow to actually use it. It will also remove the Memlet path of
+    `edge_to_replace`.
+    """
+
+    # Find all data that is already inside Map.
+    nodes_available_in_second_map: Final[dict[dace_nodes.AccessNode, str]] = {
+        iedge.src: "OUT_" + iedge.dst_conn[3:]
+        for iedge in state.in_edges(second_map_entry)
+        # TODO(phimuell): Remove the view check once `_populate_nested_sdfg()` is able to handle them.
+        if isinstance(iedge.src, dace_nodes.AccessNode)
+        and (not gtx_transformations.utils.is_view(iedge.src, sdfg))
+    }
+
+    nsdfg_node = state.add_nested_sdfg(
+        sdfg=nsdfg,
+        inputs=input_node_map.keys(),
+        outputs={output_name: None},
+        # symbol_mapping=first_map_param_mapping,
+    )
+
+    if second_map_entry != second_inner_map_entry:
+        second_inner_path = [second_map_entry, second_inner_map_entry, nsdfg_node]
+    else:
+        second_inner_path = [second_map_entry, nsdfg_node]
+
+    for input_name, required_node in input_node_map.items():
+        if required_node in nodes_available_in_second_map:
+            conn_to_use = nodes_available_in_second_map[required_node]
+
+            # Update the range to ensure that everything is mapped into it.
+            memlet_path_to_widen = state.memlet_path(
+                next(iter(state.in_edges_by_connector(second_map_entry, "IN_" + conn_to_use[4:])))
+            )
+            for edge in memlet_path_to_widen:
+                edge.data.try_initialize(
+                    sdfg, state, edge
+                )  # There is not `Memlet::set_src_subset()`.
+                edge.data.src_subset = dace_sbs.Range.from_array(sdfg.arrays[required_node.data])
+                if edge.dst is second_map_entry:
+                    break
+            else:
+                raise RuntimeError("Unreachable code.")
+
+        else:
+            conn_to_use = second_map_entry.next_connector(try_name=input_name)
+            second_map_entry.add_scope_connectors(conn_to_use)
+            state.add_edge(
+                required_node,
+                None,
+                second_map_entry,
+                "IN_" + conn_to_use,
+                dace.Memlet.from_array(required_node.data, required_node.desc(sdfg)),
+            )
+            conn_to_use = "OUT_" + conn_to_use
+
+        # Connect to the nested SDFG
+        state.add_memlet_path(
+            *second_inner_path,
+            memlet=dace.Memlet.from_array(required_node.data, required_node.desc(sdfg)),
+            src_conn=conn_to_use,
+            dst_conn=input_name,
+        )
+
+    # In case there is no input use an empty edge to bind the nested SDFG into the scope.
+    if len(input_node_map) == 0:
+        state.add_edge(
+            second_map_entry,
+            None,
+            nsdfg_node,
+            None,
+            dace.Memlet(),
+        )
+
+    state.add_edge(
+        nsdfg_node,
+        output_name,
+        outer_output_node,
+        None,
+        dace.Memlet(f"{outer_output_node.data}[0]"),
+    )
+
+    # FIXME(benweb): can probably remove `edge_to_replace`
+
+    # Now removing the edge that we just replaced. We will only replace at most the
+    #  Memlet path, the actual source, i.e. the first Map, will still be there.
+    #  To remove it, one should call a dead dataflow elimination.
+    # state.remove_memlet_path(edge_to_replace)
+
+    # remove deref tasklet and its directly connected edges
+    for e in state.in_edges(deref_tlet):
+        state.remove_memlet_path(e)
+    out_edges = state.out_edges(deref_tlet)
+    assert 1 == len(out_edges)
+    state.remove_memlet_path(out_edges[0])
+    state.remove_node(deref_tlet)
+
+    # sdfg.view()
+    # breakpoint()
+
+    return nsdfg_node
+
+
 def _insert_nested_sdfg(
     sdfg: dace.SDFG,
     state: dace.SDFGState,
@@ -540,7 +1087,8 @@ def _populate_nested_sdfg(
 
                 output_name, output_desc = nsdfg.add_array(
                     f"__inline_fuser_replacing_{intermediate_node.data}",
-                    shape=tuple(exchange_subset),
+                    shape=(1,),
+                    # shape=tuple(exchange_subset),
                     dtype=intermediate_node.desc(sdfg).dtype,
                     find_new_name=True,
                     transient=False,
@@ -549,7 +1097,7 @@ def _populate_nested_sdfg(
                     replicated_node_map[oedge.src],
                     oedge.src_conn,
                     nstate.add_access(output_name),
-                    oedge.dst_conn,
+                    None,
                     memlet=dace.Memlet(
                         data=output_name,
                         subset=dace_sbs.Range.from_array(output_desc),
@@ -648,6 +1196,164 @@ def _populate_nested_sdfg(
     assert output_name is not None
 
     return nsdfg, input_node_map, output_name
+
+
+def _get_unstructured_first_map_parameter_to_second_map_mapping1(
+    state: dace.SDFGState,
+    first_map: dace_nodes.Map,
+    write_edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    second_map: dace_nodes.Map,
+    read_edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    indices_edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    deref_indices: tuple[str, ...],
+) -> dict[str, dace_sym.SymbolicType]:
+    """Expresses the values of the first Map's parameter name in terms of the second map."""
+    assert first_map.get_param_num() == second_map.get_param_num()
+    assert isinstance(write_edge.dst, dace_nodes.MapExit)
+    assert write_edge.data.get_dst_subset(write_edge, state) is not None
+    assert isinstance(read_edge.src, dace_nodes.MapEntry)
+    assert read_edge.data.get_src_subset(read_edge, state) is not None
+
+    parameter_mapping: dict[str, str] = {}
+
+    first_map_params = set(first_map.params)
+    second_map_params = set(second_map.params)
+
+    indices_connector = indices_edge.dst_conn
+
+    write_edge_subset = write_edge.data.subset
+    read_edge_subset = read_edge.data.subset
+    read_edge_dims = read_edge_subset.dims()
+    assert read_edge_dims == write_edge_subset.dims()
+    read_edge_dim = deref_indices_dim = 0
+
+    # solve for one dim at a time
+    # (could technically do a full system of equations, but we're assuming a simpler scenario here,
+    # i.e., each equation determines one map parameter of the first map depending on a single map parameter
+    # of the second map)
+    while read_edge_dim < read_edge_dims:
+
+        rs, re, rt = read_edge_subset[read_edge_dim]
+        ws, we, wt = write_edge_subset[read_edge_dim]
+
+        # not sure if we really need this
+        assert (rt == 1) == True and (wt == 1) == True
+
+        # FIXME(benweb): should check scalar write
+        assert (ws == we) == True
+
+        write_index = ws
+
+        if (rs == re) == True:
+            # we assume we select this dimension, hence it won't appear in `deref_index`
+            # FIXME(benweb): implement
+            assert False
+        else:
+            # `deref_index` has to be taken into account for this dimension
+            # FIXME(benweb): we assume the whole range of the data is covered, check that!
+            read_index = dace_sym.pystr_to_symbolic(deref_indices[deref_indices_dim])
+
+            deref_indices_dim += 1
+
+        # FIXME(benweb): substitue `indices_connector` if necessary
+
+        read_edge_dims += 1
+
+    # breakpoint()
+
+    # # If we read the data then we use the parameters of the second Map. However, we
+    # #  must now figuring out to which value of the first map this corresponds to.
+    # for dim in range(first_map.get_param_num()):
+    #     first_map_param = first_map_param_mapping[dim]
+    #     first_map_access = first_map_accesses[dim]
+    #     second_map_access = second_map_accesses[dim]
+    #
+    #     first_map_param_uniq = dace_sym.pystr_to_symbolic(
+    #         f"__unique_param_{dim}_{first_map_param!s}_{id(second_map_access)}"
+    #     )
+    #     first_map_access_uniq = first_map_access.subs({first_map_param: first_map_param_uniq})
+    #
+    #     res = sympy.solve(sympy.Eq(first_map_access_uniq, second_map_access), first_map_param_uniq)
+    #     if len(res) != 1:
+    #         raise ValueError(
+    #             f"Could not solve access in dimension {dim}: '{first_map_access} == {second_map_access}'"
+    #         )
+    #     parameter_mapping[first_map_param] = res[0]
+
+    return parameter_mapping
+
+
+def _get_unstructured_first_map_parameter_to_second_map_mapping2(
+    state: dace.SDFGState,
+    first_map: dace_nodes.Map,
+    write_edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    second_map: dace_nodes.Map,
+    read_edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    indices_edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    deref_indices: tuple[str, ...],
+) -> dict[str, dace_sym.SymbolicType]:
+    """Expresses the values of the first Map's parameter name in terms of the second map."""
+    assert first_map.get_param_num() == second_map.get_param_num()
+    assert isinstance(write_edge.dst, dace_nodes.MapExit)
+    assert write_edge.data.get_dst_subset(write_edge, state) is not None
+    assert isinstance(read_edge.src, dace_nodes.MapEntry)
+    assert read_edge.data.get_src_subset(read_edge, state) is not None
+
+    parameter_mapping: dict[str, str] = {}
+
+    # we assume the `write_edge` one only writes a scalar
+    first_map_accesses = write_edge.data.get_dst_subset(write_edge, state).min_element()
+    second_map_accesses = read_edge.data.get_src_subset(read_edge, state)
+
+    # We assume that the different dimensions are independent, i.e. each parameter is
+    #  used to access exactly one dimension, this rules out accesses such as
+    #  `a[i + j, i - j]`. This is okay for GT4Py. However, we have now to find out
+    #  which parameter acts in which dimensions.
+    first_map_param_mapping = _find_dimensions_access(first_map.params, first_map_accesses)
+
+    # FIXME(benweb): we are completely ignoring the symbols of a possible _neighbor map_!
+
+    indices_connector = indices_edge.dst_conn
+    deref_dim = 0
+
+    # If we read the data then we use the parameters of the second Map. However, we
+    #  must now figuring out to which value of the first map this corresponds to.
+    for dim in range(first_map.get_param_num()):
+        first_map_param = first_map_param_mapping[dim]
+        first_map_access = first_map_accesses[dim]
+        second_map_access_range = second_map_accesses[dim]
+
+        rs, re, rt = second_map_access_range
+        assert (rt == 1) == True
+        if (rs == re) == True:
+            # we assume we select this dimension, hence it won't appear in `deref_index`
+            # FIXME(benweb): do we need to take into account the ranges of the params of the maps?
+            # FIXME(benweb): or we check that they're equal?
+            second_map_access = rs
+        else:
+            # `deref_index` has to be taken into account for this dimension
+            # FIXME(benweb): we assume the whole range of the data is covered, check that!
+            second_map_access = dace_sym.pystr_to_symbolic(deref_indices[deref_dim])
+            deref_dim += 1
+
+        first_map_param_uniq = dace_sym.pystr_to_symbolic(
+            f"__unique_param_{dim}_{first_map_param!s}_{id(second_map_access)}"
+        )
+        first_map_access_uniq = first_map_access.subs({first_map_param: first_map_param_uniq})
+
+        res = sympy.solve(sympy.Eq(first_map_access_uniq, second_map_access), first_map_param_uniq)
+        if len(res) != 1:
+            raise ValueError(
+                f"Could not solve access in dimension {dim}: '{first_map_access} == {second_map_access_range}'"
+            )
+
+        # substitue `indices_connector` if necessary
+        res = str(res[0]).replace(indices_connector, str(indices_edge.data))
+        parameter_mapping[first_map_param] = res
+
+    assert deref_dim == len(deref_indices)
+
+    return parameter_mapping
 
 
 def _get_first_map_parameter_to_second_map_mapping(
@@ -753,3 +1459,111 @@ def _compute_offset(
             avail_second_map_params.discard(next(iter(used_param_symbols)))
 
     return offset
+
+
+def horizontal_map_extending_range_fusion(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    map1: dace_nodes.MapEntry,
+    map2: dace_nodes.MapEntry,
+):
+
+    # Plan:
+    # - create if block with condition
+    # - move nodes from both maps into if bloock
+    #   - add arrays and access nodes from maps
+    #   - move nodes
+    #   - what about memlets?
+    #   - connect nodes from original maps to new access nodes
+    # - create new map with extended range
+    # - rewire inputs/outputs inside/outside to new map and if block
+
+
+    # create if block
+    nsdfg = dace.SDFG(f"_extending_range_fused_{sdfg.name}_{map1.label}_{map2.label}")
+    if_block = dace.sdfg.state.ConditionalBlock("if_0", sdfg, state)
+    nsdfg.add_node(if_block, is_start_block=True)
+
+    true_cfg = dace.ControlFlowRegion(nsdfg)
+    true_state = true_cfg.add_state()
+    # breakpoint()
+    if_block.add_branch("True", true_cfg)
+
+    false_cfg = dace.ControlFlowRegion(nsdfg)
+    false_state = false_cfg.add_state()
+    if_block.add_branch("False", false_cfg)
+
+    # state.add_nested_sdfg(nsdfg, set(), set())
+    nsdfg.view()
+
+    map1_nodes = OrderedSet(state.scope_subgraph(map1, include_entry=False, include_exit=False))
+    map2_nodes = OrderedSet(state.scope_subgraph(map2, include_entry=False, include_exit=False))
+
+    copy_nodes_into_nested_sdfg_state(
+        sdfg,
+        state,
+        nsdfg,
+        true_state,
+        map1_nodes,
+    )
+    copy_nodes_into_nested_sdfg_state(
+        sdfg,
+        state,
+        nsdfg,
+        false_state,
+        map2_nodes,
+    )
+
+    # create map with extended range
+    assert map1.params == map2.params
+    extended_range = dace_sbs.union(map1.range, map2.range)
+
+    fused_map = state.add_map(
+        f"fused_{map1.label}_{map2.label}",
+        list(zip(map1.params, extended_range)),
+    )
+
+
+
+def copy_nodes_into_nested_sdfg_state(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    nsdfg: dace.SDFG,
+    nstate: dace.SDFGState,
+    nodes_to_replicate: OrderedSet[dace_nodes.Node],
+):
+
+    # Replicate the nodes into the nested SDFG.
+    replicated_node_map: dict[dace_nodes.Node, dace_nodes.Node] = {}
+
+    for node_to_replicate in nodes_to_replicate:
+        if (
+            isinstance(node_to_replicate, dace_nodes.AccessNode)
+            and node_to_replicate.data not in nsdfg.arrays
+        ):
+            dname = node_to_replicate.data
+            ddesc = sdfg.arrays[dname]
+            nsdfg.add_datadesc(dname, ddesc.clone())
+        replicated_node = copy.deepcopy(node_to_replicate)
+        replicated_node_map[node_to_replicate] = replicated_node
+        nstate.add_node(replicated_node)
+
+    # Replicate the connections.
+    for node_to_replicate in nodes_to_replicate:
+        replicated_node = replicated_node_map[node_to_replicate]
+
+        for oedge in state.out_edges(node_to_replicate):
+            dst_node = oedge.dst
+
+            if dst_node not in nodes_to_replicate:
+                # FIXME(benweb): check that
+                # must be one of the map entries or exits
+                continue
+
+            nstate.add_edge(
+                replicated_node_map[oedge.src],
+                oedge.src_conn,
+                replicated_node_map[oedge.dst],
+                oedge.dst_conn,
+                dace.Memlet.from_memlet(oedge.data),
+            )

@@ -464,6 +464,10 @@ class DaCeTranslator(
         )
 
         sdfg = gtx_dace_lowering.lower_program_to_sdfg(ir, offset_provider_type, column_axis)
+        from pathlib import Path
+        print(f"Inside `DaCeTranslator`, GTIR -> SDFG: SDFG name: '{sdfg.name}'")
+        Path(f"./intermediate_sdfgs/{sdfg.name}/").mkdir(parents=True, exist_ok=True)
+        sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_after_translation.sdfgz")
 
         constant_symbols = find_constant_symbols(
             ir,
@@ -485,6 +489,8 @@ class DaCeTranslator(
                 ),
                 **auto_optimize_args,
             )
+            print(f"Inside `DaCeTranslator`, after SDFG auto opt: SDFG name: '{sdfg.name}'")
+            sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_after_optimization.sdfgz")
         elif on_gpu:
             # Note that `gt_substitute_compiletime_symbols()` will run `gt_simplify()`
             # at entry, in order to avoid some issue in constant propagatation.

@@ -33,7 +33,7 @@ from .gpu_utils import (
     gt_gpu_transformation,
     gt_set_gpu_blocksize,
 )
-from .inline_fuser import inline_dataflow_into_map
+from .inline_fuser import inline_dataflow_into_map, horizontal_map_extending_range_fusion
 from .local_double_buffering import gt_create_local_double_buffering
 from .loop_blocking import LoopBlocking
 from .map_fusion import (
@@ -155,5 +155,6 @@ __all__ = [
     "gt_substitute_compiletime_symbols",
     "gt_vertical_map_split_fusion",
     "inline_dataflow_into_map",
+    "horizontal_map_extending_range_fusion",
     "splitting_tools",
 ]

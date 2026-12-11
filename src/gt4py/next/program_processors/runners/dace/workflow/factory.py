@@ -89,6 +89,10 @@ def make_dace_translator(
             without an external workspace in `cfg`.
     """
     optimization_args = dict(auto_optimize_args or {})
+    if cfg.auto_optimize and config.DACE_BLOCKING_FULL_COLUMN_THRESHOLD > 0:
+        optimization_args.setdefault(
+            "blocking_full_column_threshold", config.DACE_BLOCKING_FULL_COLUMN_THRESHOLD
+        )
     if optimization_args and not cfg.auto_optimize:
         warnings.warn(
             "Optimizations args given, but auto-optimize is disabled.",
@@ -204,9 +208,21 @@ def make_dace_compile_workflow(
     compilation_step = compilation(cfg)
 
     if cfg.cached_translation:
-        translation_step = cache.persistent_translation_cache(
-            translation_step, "dace", cfg.cache_lifetime
+
+        original_translation_step = translation_step
+
+        cached_translation_step = cache.persistent_translation_cache(
+            original_translation_step, "dace", cfg.cache_lifetime
         )
+
+        def hacked_cached_translation(inp):
+            if inp.data.id == "compute_velocity_advection_in_corrector_step":
+            # if inp.data.id == "compute_velocity_advection_in_corrector_step" or True:
+                return original_translation_step(inp)
+            else:
+                return cached_translation_step(inp)
+
+        translation_step = hacked_cached_translation
 
     return recipes.OTFCompileWorkflow(
         translation=translation_step, bindings=bindings(cfg), compilation=compilation_step

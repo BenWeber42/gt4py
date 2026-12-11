@@ -180,6 +180,9 @@ def test_laplap(zero_based_index: bool):
     ref, res = util.make_sdfg_args(sdfg)
     util.compile_and_run_sdfg(sdfg, **ref)
 
+    sdfg.save("../icon4py/sdfgs/laplap_inlining_test_sdfg_before.sdfgz")
+
+    breakpoint()
     nsdfg_m1, output_node_m1 = gtx_transformations.inline_dataflow_into_map(
         sdfg=sdfg,
         state=state,
@@ -191,6 +194,8 @@ def test_laplap(zero_based_index: bool):
         state=state,
         edge=edge_p1,
     )
+
+    sdfg.save("../icon4py/sdfgs/laplap_inlining_test_sdfg_after.sdfgz")
 
     assert state.out_degree(lap) == 0
     assert state.in_degree(laplap_tlet) == 2
@@ -364,59 +369,325 @@ def test_multiple_value_exchange_partial():
     assert case_not_supported_and_thus_none is None
 
 
-def _make_sdfg_with_dref_tasklet():
+def _make_sdfg_with_dref_tasklet(
+    horizontal_size: int = 100,
+    vertical_size: int = 30,
+    first_map_offset: int = 5,
+):
     sdfg = dace.SDFG(util.unique_name(f"sdfg_with_dref_target"))
     state = sdfg.add_state(is_start_block=True)
+
 
     for name in "abc":
         sdfg.add_array(
             name,
-            shape=(10,),
+            shape=(horizontal_size, vertical_size),
             dtype=dace.float64,
             transient=name == "b",
         )
     sdfg.add_array(
         "idx",
-        shape=(10,),
+        shape=(horizontal_size, 2),
         dtype=dace.int32,
         transient=False,
     )
 
     b = state.add_access("b")
+    idx = state.add_access("idx")
     state.add_mapped_tasklet(
-        "first_map",
-        map_ranges={"__i": "0:10"},
-        inputs={"__in": dace.Memlet("a[__i]")},
-        outputs={"__out": dace.Memlet("b[__i]")},
+        "producer",
+        map_ranges={"__i": f"{first_map_offset}:{first_map_offset + horizontal_size}", "__k": f"0:{vertical_size}"},
+        inputs={"__in": dace.Memlet(f"a[__i - {first_map_offset}, __k]")},
+        outputs={"__out": dace.Memlet(f"b[__i - {first_map_offset}, __k]")},
         code="__out = math.sin(__in) + 1.0",
         output_nodes={b},
         external_edges=True,
     )
-    _, me2, _ = state.add_mapped_tasklet(
-        "dref",
-        map_ranges={"__in": "0:10"},
-        inputs={
-            "__field": dace.Memlet("b[0:10]"),
-            "__idx": dace.Memlet("idx[__i]"),
-        },
-        outputs={"__out": dace.Memlet("c[__i]")},
-        code="__out = __field[__idx] + 1.0",
-        input_nodes={b},
-        external_edges=True,
+    consumer_map_entry, consumer_map_exit = state.add_map(
+        "consumer_map",
+        ndrange={"__i": f"0:{horizontal_size}", "__k": f"0:{vertical_size}"},
     )
+
+    consumer_deref_0 = state.add_tasklet(
+        "tlet_0_deref",
+        inputs={
+            "__tlet_field": None,
+            "__tlet_index": dace.int32,
+        },
+        outputs={
+            "__tlet_val": dace.float64,
+        },
+        code="__tlet_val = __tlet_field[(__tlet_index - 7), __k]",
+    )
+    consumer_deref_1 = state.add_tasklet(
+        "tlet_1_deref",
+        inputs={
+            "__tlet_field": None,
+            "__tlet_index": dace.int32,
+        },
+        outputs={
+            "__tlet_val": dace.float64,
+        },
+        code="__tlet_val = __tlet_field[(__tlet_index - 7), __k]",
+    )
+    consumer_computation = state.add_tasklet(
+        "tlet_2_multiplies",
+        inputs={
+            "__tlet_arg0": None,
+            "__tlet_arg1": None
+        },
+        outputs={
+            "__tlet_result": None
+        },
+        code="__tlet_result = (__tlet_arg0 * __tlet_arg1)",
+    )
+
+    consumer_map_entry.add_scope_connectors("b")
+    state.add_edge(b, None, consumer_map_entry, "IN_b", dace.Memlet(f"b[0:{horizontal_size}, 0:{vertical_size}]"))
+    edges_to_replace = []
+    # FIXME(benweb): change memlet subset to "b[0:100, __k]" to test reshaping
+    edges_to_replace.append(
+        state.add_edge(consumer_map_entry, "OUT_b", consumer_deref_0, "__tlet_field", dace.Memlet(f"b[0:{horizontal_size}, 0:{vertical_size}]"))
+    )
+    edges_to_replace.append(
+        state.add_edge(consumer_map_entry, "OUT_b", consumer_deref_1, "__tlet_field", dace.Memlet(f"b[0:{horizontal_size}, 0:{vertical_size}]"))
+    )
+
+    consumer_map_entry.add_scope_connectors("idx")
+    state.add_edge(idx, None, consumer_map_entry, "IN_idx", dace.Memlet(f"idx[0:{horizontal_size}, 0:2]"))
+    state.add_edge(consumer_map_entry, "OUT_idx", consumer_deref_0, "__tlet_index", dace.Memlet("idx[__i, 0]"))
+    state.add_edge(consumer_map_entry, "OUT_idx", consumer_deref_1, "__tlet_index", dace.Memlet("idx[__i, 1]"))
+
+    sdfg.add_array(
+        f"tmp_deref_0",
+        shape=(1,),
+        dtype=dace.float64,
+        transient=True,
+        storage=dace.dtypes.StorageType.Register,
+    )
+    tmp_deref_0 = state.add_access(f"tmp_deref_0")
+    sdfg.add_array(
+        f"tmp_deref_1",
+        shape=(1,),
+        dtype=dace.float64,
+        transient=True,
+        storage=dace.dtypes.StorageType.Register,
+    )
+    tmp_deref_1 = state.add_access(f"tmp_deref_1")
+    state.add_edge(consumer_deref_0, "__tlet_val", tmp_deref_0, None, dace.Memlet("tmp_deref_0[0]"))
+    state.add_edge(consumer_deref_1, "__tlet_val", tmp_deref_1, None, dace.Memlet("tmp_deref_1[0]"))
+    state.add_edge(tmp_deref_0, None, consumer_computation, "__tlet_arg0", dace.Memlet("tmp_deref_0[0]"))
+    state.add_edge(tmp_deref_1, None, consumer_computation, "__tlet_arg1", dace.Memlet("tmp_deref_1[0]"))
+
+    consumer_map_exit.add_scope_connectors("c")
+    state.add_edge(consumer_computation, "__tlet_result", consumer_map_exit, "IN_c", dace.Memlet("c[__i, __k]"))
+    state.add_edge(consumer_map_exit, "OUT_c", state.add_access("c"), None, dace.Memlet(f"c[0:{horizontal_size}, 0:{vertical_size}]"))
+
+    # sdfg.view()
+    # sdfg.save("../icon4py/sdfgs/unstructured_inlining_test_sdfg_building.sdfgz")
     sdfg.validate()
 
-    edge_to_replace = next(
-        iter(oedge for oedge in state.out_edges(me2) if oedge.dst_conn == "__field")
-    )
-
-    return sdfg, state, edge_to_replace
+    return sdfg, state, edges_to_replace
 
 
 def test_deref_tasklet():
-    sdfg, state, edge_to_replace = _make_sdfg_with_dref_tasklet()
+    horizontal_size = 20
+    vertical_size = 5
+    first_map_offset = 5
 
-    case_not_supported_and_thus_none = gtx_transformations.inline_fuser.find_nodes_to_inline(
-        sdfg, state, edge_to_replace
+    sdfg, state, edges_to_replace = _make_sdfg_with_dref_tasklet(
+        horizontal_size=horizontal_size,
+        vertical_size=vertical_size,
+        first_map_offset=first_map_offset,
     )
-    assert case_not_supported_and_thus_none is None
+    sdfg.simplify()
+
+    rng = np.random.default_rng(42)
+    a = rng.random((horizontal_size, vertical_size), dtype=np.float64)
+    idx = np.empty((horizontal_size, 2), dtype=np.int32)
+    from random import sample
+    idx[:, 0] = sample(list(range(horizontal_size)), k=horizontal_size)
+    idx[:, 1] = sample(list(range(horizontal_size)), k=horizontal_size)
+    # idx[:] += 7
+
+    # idx[:, 0] = list(range(horizontal_size))
+    # idx[:, 1] = list(range(horizontal_size))
+    idx[:] += 7
+
+    c_unfused = rng.random((horizontal_size, vertical_size), dtype=np.float64)
+    c_fused = rng.random((horizontal_size, vertical_size), dtype=np.float64)
+
+    sdfg(
+        a=a,
+        idx=idx,
+        c=c_unfused,
+    )
+
+    sdfg.save("../icon4py/sdfgs/unstructured_inlining_test_sdfg_before.sdfgz")
+    nsdfg1 = gtx_transformations.inline_fuser.inline_unstructured_dataflow_into_map(
+        sdfg, state, edges_to_replace[0],
+    )
+    # sdfg.view()
+    nsdfg2 = gtx_transformations.inline_fuser.inline_unstructured_dataflow_into_map(
+        sdfg, state, edges_to_replace[1],
+    )
+    sdfg.save("../icon4py/sdfgs/unstructured_inlining_test_sdfg_after.sdfgz")
+    sdfg.validate()
+    # sdfg.view()
+
+    assert nsdfg1 is not None
+    assert nsdfg2 is not None
+
+    # FIXME(benweb): make sure we can actually remove the producer
+    gtx_transformations.gt_eliminate_dead_dataflow(
+        sdfg,
+        # run_simplify=False,
+        run_simplify=True, # FIXME(benweb): I don't think this should be necessary
+        validate=False,
+    )
+    # sdfg.view()
+    sdfg.name = "second"
+    sdfg.validate()
+
+    sdfg(
+        a=a,
+        idx=idx,
+        c=c_fused,
+    )
+
+    # print(a)
+    # print(c_unfused)
+    # print(c_fused)
+    assert np.allclose(c_unfused, c_fused)
+
+
+def test_dace_symbol_shadowing():
+
+    M = dace.symbol("M")
+    N = dace.symbol("N")
+
+    @dace.program
+    def symbol_shadowing_sdfg(
+        A: dace.float32[N],
+        B: dace.float32[N],
+        C: dace.float32[N],
+    ):
+        for i in dace.map[0:M]:
+            # this leads to a C++ for loop like:
+            #
+            # for (int i = 0; i < i; i += 1) {
+            #
+            # The issue being the `i < i`!
+            for i in dace.map[0:i]:
+                C[i] = A[i] + B[i]
+
+    sdfg = symbol_shadowing_sdfg.to_sdfg(simplify=True)
+    # sdfg.view()
+    sdfg.validate()
+
+    dtype = np.float32
+    rng = np.random.default_rng(42)
+    _M = 2
+    _N = 2
+    A = rng.random((_N), dtype=dtype)
+    B = rng.random((_N), dtype=dtype)
+    C = rng.random((_N), dtype=dtype)
+    C_ref = rng.random((_N), dtype=dtype)
+    C_ref[:] = C
+    C_ref[:_M - 1] = A[:_M - 1] + B[:_M - 1]
+
+    sdfg(
+        A=A,
+        B=B,
+        C=C,
+        N=_N,
+        M=_M,
+    )
+
+    assert np.allclose(C, C_ref)
+
+
+def test_compute_velocity_advection_in_corrector_step():
+
+
+    sdfg = dace.SDFG.from_file("../icon4py/sdfgs/compute_velocity_advection_in_corrector_step/compute_velocity_advection_in_corrector_step_after_pointwise_fusion.sdfgz")
+    sdfg.validate()
+
+    # FIXME(benweb): doesn't work if metric collection is enabled, because it will insert a new start state before
+    state = sdfg.start_block
+    validate_all = False
+
+    def get_edges_from_access(access):
+        data = next(filter(lambda node: node.label == access, state.nodes()))
+        edge_to_map = state.out_edges(data)
+        assert 1 == len(edge_to_map)
+        assert 1 == len(state.in_edges(data))
+        consumer_entry = edge_to_map[0].dst
+        return filter(lambda edge: edge.data.data == access, state.out_edges(consumer_entry))
+
+    def inline(edges_to_replace):
+        for e in edges_to_replace:
+            gtx_transformations.inline_fuser.inline_unstructured_dataflow_into_map(
+                sdfg, state, e,
+            )
+            sdfg.validate()
+
+    # inline(get_edges_from_access("gtir_tmp_101"))
+    inline(get_edges_from_access("gtir_tmp_161"))
+    inline(get_edges_from_access("gtir_tmp_126"))
+    inline(get_edges_from_access("gtir_tmp_155"))
+
+    # seems to be needed here
+    sdfg.to_json(hash=False)
+
+    gtx_transformations.gt_eliminate_dead_dataflow(
+        sdfg,
+        # run_simplify=False,
+        run_simplify=True, # FIXME(benweb): I don't think this should be necessary
+        validate=False,
+    )
+    sdfg.validate()
+
+    sdfg.save("../icon4py/sdfgs/compute_velocity_advection_in_corrector_step/compute_velocity_advection_in_corrector_step_after_inlining.sdfgz")
+
+    return # below the attempts to get `horizontal_map_extending_range_fusion` working
+
+    map1 = next(
+        node for node in sdfg.start_block.nodes()
+        if node.label.startswith("map_57_fieldop") and isinstance(node, dace_nodes.MapEntry)
+    )
+    map2 = next(
+        node for node in sdfg.start_block.nodes()
+        if node.label.startswith("map_54_fieldop") and isinstance(node, dace_nodes.MapEntry)
+    )
+    # gtx_transformations.horizontal_map_extending_range_fusion(sdfg, state, map1, map2)
+
+    return # below the attempts to get `MapFusionVertical` working
+
+    vertical_map_fusion = gtx_transformations.MapFusionVertical(
+        only_toplevel_maps=True,
+        consolidate_edges_only_if_not_extending=True,
+        require_exclusive_intermediates=True, # added by Ben
+    )
+    # TODO(phimuell): Remove that hack once [issue#1911](https://github.com/spcl/dace/issues/1911)
+    #   has been solved.
+    from ordered_set import OrderedSet
+    single_use_data = {sdfg: OrderedSet("gtir_tmp_4")}
+    vertical_map_fusion._single_use_data = single_use_data
+
+    # Fold single iteration Map dimensions first, otherwise their Memlets still
+    #  refer to the parameter symbolically and `Range.covers()` fails to see that
+    #  a producer covers a consumer, rejecting legal fusions.
+    sdfg.apply_transformations_repeated(
+        gtx_transformations.TrivialMapDimensionFolding(only_toplevel_maps=True),
+        validate=False,
+        validate_all=validate_all,
+    )
+
+    sdfg.apply_transformations_repeated(
+        vertical_map_fusion,
+        validate=False,
+        validate_all=validate_all,
+    )
+
+    sdfg.save("../icon4py/sdfgs/compute_velocity_advection_in_corrector_step/compute_velocity_advection_in_corrector_step_after_inlining.sdfgz")

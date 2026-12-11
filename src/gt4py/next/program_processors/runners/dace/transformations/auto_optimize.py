@@ -148,9 +148,10 @@ def gt_auto_optimize(
     gpu: bool,
     unit_strides_kind: Optional[gtx_common.DimensionKind] = None,
     transient_memory_mode: TransientMemoryMode = TransientMemoryMode.POOL,
-    gpu_block_size: Optional[Sequence[int | str] | str] = (32, 8, 1),
+    # gpu_block_size: Optional[Sequence[int | str] | str] = (32, 8, 1),
+    gpu_block_size: Optional[Sequence[int | str] | str] = (61, 1, 1),
     gpu_block_size_1d: Optional[Sequence[int | str] | str] = (64, 1, 1),
-    gpu_block_size_2d: Optional[Sequence[int | str] | str] = None,
+    gpu_block_size_2d: Optional[Sequence[int | str] | str] = (64, 1, 1),
     gpu_block_size_3d: Optional[Sequence[int | str] | str] = None,
     gpu_maxnreg: Optional[int] = None,
     blocking_dims: Optional[Sequence[gtx_common.Dimension]] = None,
@@ -175,6 +176,7 @@ def gt_auto_optimize(
     vertical_split_allow_shared_output: bool = False,
     vertical_split_shared_output_data: Optional[Sequence[str]] = None,
     vertical_split_shared_output_dimension: Optional[Union[gtx_common.Dimension, str]] = None,
+    blocking_full_column_threshold: Optional[int] = None,
     **kwargs: Any,
 ) -> dace.SDFG:
     """Performs GT4Py specific optimizations on the SDFG in place.
@@ -284,6 +286,10 @@ def gt_auto_optimize(
     """
     uids = gtx_utils.IDGeneratorPool()
     device = dace.DeviceType.GPU if gpu else dace.DeviceType.CPU
+    if optimization_hooks is not None:
+        print(f"SDFG '{sdfg.name}' optimization_hooks is '{optimization_hooks}'")
+    else:
+        print(f"SDFG '{sdfg.name}' optimization_hooks is None")
     optimization_hooks = optimization_hooks or {}
 
     with dace.config.temporary_config():
@@ -298,6 +304,12 @@ def gt_auto_optimize(
         #  that the origin can potentially be negative.
         #  See also [issue#2095](https://github.com/spcl/dace/issues/2095)
         dace.Config.set("optimizer", "symbolic_positive", value=False)
+
+        from pathlib import Path
+        Path(f"./intermediate_sdfgs/{sdfg.name}/").mkdir(parents=True, exist_ok=True)
+
+        print(f"Inside `gt_auto_optimize`, Before Opt Simplify: SDFG name: '{sdfg.name}'")
+        sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_before_opt_simplify.sdfgz")
 
         # Initial Cleanup
         # NOTE: The initial simplification stage must be synchronized with the one that
@@ -319,6 +331,9 @@ def gt_auto_optimize(
                 validate=False,
                 validate_all=validate_all,
             )
+
+        print(f"Inside `gt_auto_optimize`, After Opt Simplify: SDFG name: '{sdfg.name}'")
+        sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_after_opt_simplify.sdfgz")
 
         # Demote the fields.
         #  Actually they should probably be at the very start of this function, however,
@@ -357,24 +372,45 @@ def gt_auto_optimize(
             sdfg, validate=False, validate_all=validate_all
         )
 
+        print(f"Inside `gt_auto_optimize`, Before Opt Top Level: SDFG name: '{sdfg.name}'")
+        sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_before_opt_top_level.sdfgz")
+
         # Process top level Maps
-        sdfg = _gt_auto_process_top_level_maps(
-            sdfg=sdfg,
-            assume_pointwise=assume_pointwise,
-            disable_splitting=disable_splitting,
-            split_maps_with_nested_sdfg=split_maps_with_nested_sdfg,
-            vertical_split_allow_shared_output=vertical_split_allow_shared_output,
-            vertical_split_shared_output_data=vertical_split_shared_output_data,
-            vertical_split_shared_output_dimension=vertical_split_shared_output_dimension,
-            optimization_hooks=optimization_hooks,
-            validate_all=validate_all,
-        )
+
+        if sdfg.name == "compute_velocity_advection_in_corrector_step":
+        # if sdfg.name == "compute_velocity_advection_in_corrector_step" or True:
+            sdfg = _gt_auto_process_top_level_maps_ben(
+                sdfg=sdfg,
+                assume_pointwise=assume_pointwise,
+                disable_splitting=disable_splitting,
+                split_maps_with_nested_sdfg=split_maps_with_nested_sdfg,
+                vertical_split_allow_shared_output=vertical_split_allow_shared_output,
+                vertical_split_shared_output_data=vertical_split_shared_output_data,
+                vertical_split_shared_output_dimension=vertical_split_shared_output_dimension,
+                optimization_hooks=optimization_hooks,
+                validate_all=validate_all,
+            )
+        else:
+            sdfg = _gt_auto_process_top_level_maps(
+                sdfg=sdfg,
+                assume_pointwise=assume_pointwise,
+                disable_splitting=disable_splitting,
+                split_maps_with_nested_sdfg=split_maps_with_nested_sdfg,
+                vertical_split_allow_shared_output=vertical_split_allow_shared_output,
+                vertical_split_shared_output_data=vertical_split_shared_output_data,
+                vertical_split_shared_output_dimension=vertical_split_shared_output_dimension,
+                optimization_hooks=optimization_hooks,
+                validate_all=validate_all,
+            )
 
         # We now ensure that point wise computations are properly double buffered,
         #  this ensures that rule 3 of ADR-18 is maintained.
         # TODO(phimuell): Figuring out if it is important to do it before the inner
         #   Map optimization. I think it is, especially when we apply `LoopBlocking`.
         gtx_transformations.gt_create_local_double_buffering(sdfg)
+
+        print(f"Inside `gt_auto_optimize`, After Opt Top Level: SDFG name: '{sdfg.name}'")
+        sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_after_opt_top_level.sdfgz")
 
         # Optimize the interior of the Maps:
         sdfg = _gt_auto_process_dataflow_inside_maps(
@@ -384,6 +420,7 @@ def gt_auto_optimize(
             blocking_only_if_independent_nodes=blocking_only_if_independent_nodes,
             promote_independent_memlets_for_blocking=promote_independent_memlets_for_blocking,
             blocking_independent_node_threshold=blocking_independent_node_threshold,
+            blocking_full_column_threshold=blocking_full_column_threshold,
             scan_loop_unrolling=scan_loop_unrolling,
             scan_loop_unrolling_factor=scan_loop_unrolling_factor,
             fuse_tasklets=fuse_tasklets,
@@ -475,6 +512,359 @@ def gt_auto_optimize(
             sdfg.validate()
 
         return sdfg
+
+
+def _gt_auto_process_top_level_maps_ben(
+    sdfg: dace.SDFG,
+    assume_pointwise: bool,
+    optimization_hooks: dict[GT4PyAutoOptHook, GT4PyAutoOptHookFun],
+    disable_splitting: bool,
+    split_maps_with_nested_sdfg: bool,
+    validate_all: bool,
+    vertical_split_allow_shared_output: bool = False,
+    vertical_split_shared_output_data: Optional[Sequence[str]] = None,
+    vertical_split_shared_output_dimension: Optional[Union[gtx_common.Dimension, str]] = None,
+) -> dace.SDFG:
+    """Optimize the Maps at the top level of the SDFG inplace.
+
+    In broad terms the function tries to reduce the number of of kernels/maps
+    by fusing/inlining them, however, the function will also perform some other
+    transformations, with the goal to promote high computational intensity and
+    occupancy (on GPU).
+
+    It is important to note that the fusion will only affect top level maps, i.e.
+    everything whose scope is `None`. Some parts of the optimization process are
+    iteratively.
+
+    For a full description of the argument see the `gt_auto_optimize()` function.
+
+    Note:
+        The function assumes that `gt_simplify()` has been called on the SDFG
+        before it is passed to this function.
+    """
+
+    # NOTE: Inside this function we have to disable the consolidation of edges.
+    #   This is because it might block the application of `SpliAccessNode`. As
+    #   an example consider a Map that writes `tmp[:, 80]` and a second Map that
+    #   writes `tmp[:, 0]`, if these two Maps are now horizontally fussed and
+    #   edge consolidation is on, then the resulting Map would "write", at least
+    #   according to the subset, after Memlet propagation, into `tmp[:, 0:80]`.
+    #   For that reason we block edge consolidation inside this function.
+    #   However, we allow allow the consolidation, in MapFusion if this does
+    #   not lead to an extension. This is because it causes some issues with
+    #   MapFusion.
+    # TODO(phimuell): Find a better way as blocking edge consolidation might
+    #   limit what MapFusion can do.
+    # TODO(phimuell): Maybe disable edge consolidation by default?
+
+    # Compute the SDFG hash to see if something has changed.
+    #  We use the hash instead of the return values of the transformation, because
+    #  computing the hash invalidates some caches that are not properly updated in Dace.
+    # TODO(phimuell): Remove this hack as soon as DaCe is fixed.
+    # TODO(phimuell): Maybe switch to `reset_cfg_list()`?
+    sdfg_hash = sdfg.hash_sdfg()
+    hash_before_step = sdfg_hash
+
+    if GT4PyAutoOptHook.TopLevelDataFlowPre in optimization_hooks:
+        optimization_hooks[GT4PyAutoOptHook.TopLevelDataFlowPre](sdfg)  # type: ignore[call-arg]
+
+    from pathlib import Path
+    Path(f"./intermediate_sdfgs/{sdfg.name}/").mkdir(parents=True, exist_ok=True)
+
+    print(f"Inside Top Level Ben, Before Pointwise Fusion: SDFG name: '{sdfg.name}'")
+    sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_before_pointwise_fusion.sdfgz")
+
+    while True:
+        # First we do scan the entire SDFG to figure out which data is only
+        #  used once and can be deleted.
+        find_single_use_data = dace_analysis.FindSingleUseData()
+        single_use_data = find_single_use_data.apply_pass(sdfg, None)
+
+        # TODO(phimuell): Use a cost measurement to decide if fusion should be done.
+
+        vertical_map_fusion = gtx_transformations.MapFusionVertical(
+            only_toplevel_maps=True,
+            consolidate_edges_only_if_not_extending=True,
+            require_exclusive_intermediates=True, # added by Ben
+            check_fusion_callback=optimization_hooks.get(  # type: ignore[arg-type]
+                GT4PyAutoOptHook.TopLevelDataFlowMapFusionVerticalCallBack, None
+            ),
+        )
+        # TODO(phimuell): Remove that hack once [issue#1911](https://github.com/spcl/dace/issues/1911)
+        #   has been solved.
+        vertical_map_fusion._single_use_data = single_use_data
+
+        # Fold single iteration Map dimensions first, otherwise their Memlets still
+        #  refer to the parameter symbolically and `Range.covers()` fails to see that
+        #  a producer covers a consumer, rejecting legal fusions.
+        sdfg.apply_transformations_repeated(
+            gtx_transformations.TrivialMapDimensionFolding(only_toplevel_maps=True),
+            validate=False,
+            validate_all=validate_all,
+        )
+
+        sdfg.apply_transformations_repeated(
+            vertical_map_fusion,
+            validate=False,
+            validate_all=validate_all,
+        )
+
+        # Try to remove some unnecessary copies.
+        sdfg.apply_transformations_repeated(
+            gtx_transformations.DoubleWriteRemover(
+                single_use_data=single_use_data,
+            ),
+            validate=False,
+            validate_all=validate_all,
+        )
+
+        # NOTE: There is a Memlet caching issue at work here, see DaCe issue 1703 and
+        #   1708. Without clearing the cache, which is done through a side effect of
+        #   `to_json()`, running `propagate_memlets_sdfg()` would lead to an invalid
+        #   SDFG.
+        sdfg.to_json(hash=False)
+
+        # Promote Maps. This will remove transients between 1D and 2D Maps, at the
+        #  cost of more data loads from memory. Empirical observations have shown
+        #  that this is beneficial; especially for Nabla4-type kernel in conjunction
+        #  with `LoopBlocking`.
+        # NOTE: We have to promote before we do horizontal Map fusion.
+        sdfg.apply_transformations_repeated(
+            gtx_transformations.MapPromoter(
+                only_toplevel_maps=True,
+                promote_vertical=True,
+                promote_horizontal=True,
+                promote_local=False,
+                promotion_callback=optimization_hooks.get(
+                    GT4PyAutoOptHook.TopLevelDataFlowMapPromotionCallBack,
+                    gt4py_default_auto_optimizer_map_promotion_checker,
+                ),
+                single_use_data=single_use_data,
+            ),
+            validate=False,
+            validate_all=validate_all,
+        )
+
+        # # Now run horizontal Map fusion, also run vertical Map fusion, because it
+        # #  might have become possible.
+        # # TODO(phimuell): Think of moving horizontal Map fusion after the splitting.
+        # horizontal_map_fusion = gtx_transformations.MapFusionHorizontal(
+        #     only_toplevel_maps=True,
+        #     consolidate_edges_only_if_not_extending=True,
+        #     check_fusion_callback=optimization_hooks.get(  # type: ignore[arg-type]
+        #         GT4PyAutoOptHook.TopLevelDataFlowMapFusionHorizontalCallBack, None
+        #     ),
+        #     # NOTE: Setting this argument to `False` has the side effect that Maps
+        #     #   without any connection to each other are fused together and by this
+        #     #   creating dependencies between otherwise unrelated Maps. However,
+        #     #   also has the side effect of integrating Maps generated in
+        #     #   `broadcast+concat_where` situations into other Maps. We should handle
+        #     #   these cases through the splitting transformations.
+        #     # TODO(phimuell): Update the other transformations such that we can
+        #     #   set the falg to `True`.
+        #     only_if_common_ancestor=False,
+        # )
+        # sdfg.apply_transformations_repeated(
+        #     [horizontal_map_fusion, vertical_map_fusion],
+        #     validate=False,
+        #     validate_all=validate_all,
+        # )
+        #
+        # # Now do some cleanup task, that may enable further fusion opportunities.
+        # #  Note for performance reasons simplify is deferred.
+        # gtx_transformations.gt_reduce_distributed_buffering(
+        #     sdfg, validate=False, validate_all=validate_all
+        # )
+        #
+        # if not disable_splitting:
+        #     # TODO(phimuell): Implement a data cleaner.
+        #     dace_sdutils.canonicalize_memlet_trees(sdfg)
+        #     dace_propagation.propagate_memlets_sdfg(sdfg)
+        #     nb_applied_splits = sdfg.apply_transformations_repeated(
+        #         [
+        #             gtx_transformations.MapSplitter(
+        #                 single_use_data=single_use_data,
+        #                 remove_dead_dataflow=True,
+        #             ),
+        #             gtx_transformations.SplitConsumerMemlet(single_use_data=single_use_data),
+        #         ],
+        #         validate=False,
+        #         validate_all=validate_all,
+        #     )
+        #     # TODO(phimuell): Find out how to skip the propagation and integrating it
+        #     #   into the split transformation.
+        #     if nb_applied_splits != 0:
+        #         # Without an applied split the SDFG is the one the canonicalization and the
+        #         #  propagation above already ran on, and both are idempotent.
+        #         dace_sdutils.canonicalize_memlet_trees(sdfg)
+        #         dace_propagation.propagate_memlets_sdfg(sdfg)
+        #
+        #     # Split the top level AccessNodes.
+        #     # NOTE: This function will also update `single_use_data`.
+        #     gtx_transformations.gt_split_access_nodes(
+        #         sdfg=sdfg,
+        #         validate=False,
+        #         validate_all=validate_all,
+        #         single_use_data=single_use_data,
+        #     )
+        #
+        #     # Perform buffer elimination.
+        #     # TODO(phimuell): Implement a faster matching.
+        #     sdfg.apply_transformations_once_everywhere(
+        #         gtx_transformations.GT4PyMapBufferElimination(
+        #             assume_pointwise=assume_pointwise,
+        #         ),
+        #         validate=False,
+        #         validate_all=validate_all,
+        #     )
+        #
+        #     # Call vertical and horizontal map fusion to fuse together maps on partially
+        #     #  overlapping range. This is an iterative process that splits the maps to
+        #     #  expose overlapping range and applies serial/parallel map fusion.
+        #     gtx_transformations.gt_vertical_map_split_fusion(
+        #         sdfg=sdfg,
+        #         run_simplify=False,
+        #         run_map_fusion=True,
+        #         fuse_map_fragments=False,  # To avoid uncontrolled Map fusing.
+        #         allow_shared_output=vertical_split_allow_shared_output,
+        #         shared_output_data=vertical_split_shared_output_data,
+        #         shared_output_split_dimension=vertical_split_shared_output_dimension,
+        #         skip=gtx_transformations.constants._GT_AUTO_OPT_TOP_LEVEL_STAGE_SIMPLIFY_SKIP_LIST,
+        #         consolidate_edges_only_if_not_extending=True,
+        #         single_use_data=single_use_data,
+        #         check_split_callback=optimization_hooks.get(  # type: ignore[arg-type]
+        #             GT4PyAutoOptHook.TopLevelDataFlowVerticalSplitCallBack, None
+        #         ),
+        #         check_fusion_callback=optimization_hooks.get(  # type: ignore[arg-type]
+        #             GT4PyAutoOptHook.TopLevelDataFlowMapFusionVerticalCallBack, None
+        #         ),
+        #         split_maps_with_nested_sdfg=split_maps_with_nested_sdfg,
+        #         validate=False,
+        #         validate_all=validate_all,
+        #     )
+        #     gtx_transformations.gt_horizontal_map_split_fusion(
+        #         sdfg=sdfg,
+        #         run_simplify=False,
+        #         run_map_fusion=True,
+        #         fuse_map_fragments=False,  # To avoid uncontrolled Map fusing.
+        #         skip=gtx_transformations.constants._GT_AUTO_OPT_TOP_LEVEL_STAGE_SIMPLIFY_SKIP_LIST,
+        #         consolidate_edges_only_if_not_extending=True,
+        #         check_split_callback=optimization_hooks.get(  # type: ignore[arg-type]
+        #             GT4PyAutoOptHook.TopLevelDataFlowHorizontalSplitCallBack, None
+        #         ),
+        #         check_fusion_callback=optimization_hooks.get(  # type: ignore[arg-type]
+        #             GT4PyAutoOptHook.TopLevelDataFlowMapFusionHorizontalCallBack, None
+        #         ),
+        #         split_maps_with_nested_sdfg=split_maps_with_nested_sdfg,
+        #         validate=False,
+        #         validate_all=validate_all,
+        #     )
+
+        # TODO(phimuell): Deprecate this transformation.
+        sdfg.apply_transformations_repeated(
+            gtx_transformations.GT4PyMapBufferElimination(
+                assume_pointwise=assume_pointwise,
+            ),
+            validate=False,
+            validate_all=validate_all,
+        )
+
+        dace_ppl.Pipeline(
+            [
+                gtx_transformations.GT4PyWriteBackBufferElimination(
+                    assume_pointwise=assume_pointwise,
+                )
+            ]
+        ).apply_pass(sdfg, {})
+
+        # TODO(phimuell): Figuring out if this is the correct location for doing it.
+        if GT4PyAutoOptHook.TopLevelDataFlowStep in optimization_hooks:
+            optimization_hooks[GT4PyAutoOptHook.TopLevelDataFlowStep](sdfg)  # type: ignore[call-arg]
+
+        # Determine if the SDFG has been modified by comparing the hash.
+        old_sdfg_hash, sdfg_hash = sdfg_hash, sdfg.hash_sdfg()
+        if old_sdfg_hash == sdfg_hash:
+            break
+        step_has_modified_sdfg = sdfg_hash != hash_before_step
+
+        # The SDFG was modified by the transformations above. The SDFG was
+        #  modified. Call Simplify and try again to further optimize.
+        simplify_result = gtx_transformations.gt_simplify(
+            sdfg,
+            validate=False,
+            validate_all=validate_all,
+            skip=gtx_transformations.constants._GT_AUTO_OPT_TOP_LEVEL_STAGE_SIMPLIFY_SKIP_LIST,
+        )
+
+        # `gt_simplify()` reports every pass it applied, so `None` means the SDFG is still the one
+        #  the hash above was taken from.
+        if simplify_result is None:
+            # The next iteration would start from the same SDFG as this one. If this one changed
+            #  nothing, it would repeat itself and find nothing again.
+            if not step_has_modified_sdfg:
+                break
+            hash_before_step = sdfg_hash
+        else:
+            hash_before_step = sdfg.hash_sdfg()
+
+    # Replace `concat_where` nodes
+    # TODO(phimuell): Are there better locations for this transformation?
+    gtx_transformations.gt_apply_concat_where_replacement_on_sdfg(
+        sdfg=sdfg,
+        single_use_data=single_use_data,
+        validate=False,
+        validate_all=validate_all,
+    )
+
+    if GT4PyAutoOptHook.TopLevelDataFlowPost in optimization_hooks:
+        optimization_hooks[GT4PyAutoOptHook.TopLevelDataFlowPost](sdfg)  # type: ignore[call-arg]
+
+    print(f"Inside Top Level Ben, After Pointwise Fusion: SDFG name: '{sdfg.name}'")
+    sdfg.save(f"./intermediate_sdfgs/{sdfg.name}/{sdfg.name}_after_pointwise_fusion.sdfgz")
+
+
+    ###########################################################################################
+    # Begin Ben's SDFG hand hacking 😬
+    ###########################################################################################
+    sdfg.validate()
+
+    state = sdfg.start_block
+
+    def get_edges_from_access(access):
+        data = next(filter(lambda node: node.label == access, state.nodes()))
+        edge_to_map = state.out_edges(data)
+        assert 1 == len(edge_to_map)
+        assert 1 == len(state.in_edges(data))
+        consumer_entry = edge_to_map[0].dst
+        return filter(lambda edge: edge.data.data == access, state.out_edges(consumer_entry))
+
+    def inline(edges_to_replace):
+        for e in edges_to_replace:
+            gtx_transformations.inline_fuser.inline_unstructured_dataflow_into_map(
+                sdfg, state, e,
+            )
+            sdfg.validate()
+
+    # inline(get_edges_from_access("gtir_tmp_101")) # this one is probably too much
+    inline(get_edges_from_access("gtir_tmp_161"))
+    inline(get_edges_from_access("gtir_tmp_126"))
+    inline(get_edges_from_access("gtir_tmp_155"))
+
+    # seems to be needed here
+    sdfg.to_json(hash=False)
+
+    gtx_transformations.gt_eliminate_dead_dataflow(
+        sdfg,
+        # run_simplify=False,
+        run_simplify=True, # FIXME(benweb): I don't think this should be necessary
+        validate=False,
+    )
+    sdfg.validate()
+    ###########################################################################################
+    # End Ben's SDFG hand hacking 😬
+    ###########################################################################################
+
+    return sdfg
 
 
 def _gt_auto_process_top_level_maps(
@@ -785,6 +1175,7 @@ def _gt_auto_process_dataflow_inside_maps(
     blocking_only_if_independent_nodes: Optional[bool],
     promote_independent_memlets_for_blocking: Optional[bool],
     blocking_independent_node_threshold: Optional[int],
+    blocking_full_column_threshold: Optional[int],
     scan_loop_unrolling: bool,
     scan_loop_unrolling_factor: int,
     fuse_tasklets: bool,
@@ -803,10 +1194,19 @@ def _gt_auto_process_dataflow_inside_maps(
     time, so the compiler will fully unroll them anyway.
     """
 
+    if sdfg.name == "compute_velocity_advection_in_corrector_step":
+        from icon4py.model.common import dimension
+        blocking_full_column_threshold = 1
+        blocking_size = 1
+        blocking_dims = list(dimension.vertical_dims())
+        blocking_only_if_independent_nodes = False
+        # breakpoint()
+
     # Separate Tasklets into dependent and independent parts to promote data
     #  reusability. It is important that this step has to be performed before
     #  `TaskletFusion` is used.
-    if blocking_dims is not None and blocking_size > 0:
+    # if blocking_dims is not None and blocking_size > 0:
+    if blocking_dims is not None and (blocking_size > 0 or blocking_full_column_threshold):
         sdfg.apply_transformations_once_everywhere(
             gtx_transformations.LoopBlocking(
                 blocking_size=blocking_size,
@@ -814,6 +1214,7 @@ def _gt_auto_process_dataflow_inside_maps(
                 require_independent_nodes=blocking_only_if_independent_nodes,
                 promote_independent_memlets=promote_independent_memlets_for_blocking,
                 independent_node_threshold=blocking_independent_node_threshold,
+                full_column_threshold=blocking_full_column_threshold,
             ),
             validate=False,
             validate_all=validate_all,
@@ -997,17 +1398,38 @@ def _gt_auto_configure_maps_and_strides(
         #   This is because how it is implemented (promotion and fusion). However,
         #   because of its current state, this should not happen, but we have to look
         #   into it.
-        gtx_transformations.gt_gpu_transformation(
-            sdfg,
-            gpu_block_size=gpu_block_size,
-            gpu_launch_bounds=gpu_launch_bounds,
-            gpu_launch_factor=gpu_launch_factor,
-            gpu_block_size_spec=gpu_block_size_spec,
-            gpu_maxnreg=gpu_maxnreg,
-            validate=False,
-            validate_all=validate_all,
-            try_removing_trivial_maps=True,
-        )
+
+        if sdfg.name == "compute_velocity_advection_in_corrector_step":
+            # breakpoint()
+            # doesn't seem to work
+            gpu_block_size_spec = dict(
+                block_size_1d=(64, 1, 1),
+                block_size_2d=(64, 1, 1),
+                block_size_3d=(64, 1, 1),
+            )
+            gtx_transformations.gt_gpu_transformation(
+                sdfg,
+                gpu_block_size=(64, 1, 1),
+                gpu_launch_bounds=gpu_launch_bounds,
+                gpu_launch_factor=gpu_launch_factor,
+                gpu_block_size_spec=gpu_block_size_spec,
+                gpu_maxnreg=gpu_maxnreg,
+                validate=False,
+                validate_all=validate_all,
+                try_removing_trivial_maps=True,
+            )
+        else:
+            gtx_transformations.gt_gpu_transformation(
+                sdfg,
+                gpu_block_size=gpu_block_size,
+                gpu_launch_bounds=gpu_launch_bounds,
+                gpu_launch_factor=gpu_launch_factor,
+                gpu_block_size_spec=gpu_block_size_spec,
+                gpu_maxnreg=gpu_maxnreg,
+                validate=False,
+                validate_all=validate_all,
+                try_removing_trivial_maps=True,
+            )
         if GT4PyAutoOptHook.AfterToGPU in optimization_hooks:
             optimization_hooks[GT4PyAutoOptHook.AfterToGPU](sdfg)  # type: ignore[call-arg]
 

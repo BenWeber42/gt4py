@@ -402,7 +402,7 @@ def gt_set_gpu_blocksize(
                 kwargs[f"{arg}_{dim}d"] = val
     kwargs["maxnreg"] = gpu_maxnreg
 
-    setter = GPUSetBlockSize(**kwargs)
+    # setter = GPUSetBlockSize(**kwargs)
 
     configured_maps = 0
     for state in sdfg.states():
@@ -417,6 +417,22 @@ def gt_set_gpu_blocksize(
             if scope_dict[node] is not None:
                 continue
             candidate = {GPUSetBlockSize.map_entry: node}
+
+            if node.label.startswith("map_64_fieldop"):
+                # kwargs = dict()
+                kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
+                kwargs["maxnreg"] = 128
+            elif node.label.startswith("map_100_fieldop"):
+                # kwargs = dict()
+                kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
+            # elif node.label.startswith("map_33_fieldop"):
+            #     # kwargs = dict()
+            #     kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
+            else:
+                # kwargs = dict()
+                kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (32, 8, 1)
+
+            setter = GPUSetBlockSize(**kwargs)
             setter.setup_match(
                 sdfg=sdfg,
                 cfg_id=cfg_id,

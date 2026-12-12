@@ -193,14 +193,15 @@ class LoopBlocking(dace_transformation.SingleStateTransformation):
         outer_entry: dace_nodes.MapEntry = self.outer_entry
 
         # FIXME(benweb): ugly hack to force fully sequential loop only on stencils from _stencil inlining_
-        if outer_entry.label not in {
-            "map_100_fieldop",
-            "map_64_fieldop",
-            # "map_33_fieldop",
-        }:
-            print(f"Skipping `LoopBlocking` for '{sdfg.name}' for map '{outer_entry.label}'")
-            return False
-        print(f"Doing `LoopBlocking` for '{sdfg.name}' for map '{outer_entry.label}'")
+        if sdfg.name == "compute_velocity_advection_in_corrector_step":
+            if outer_entry.label not in {
+                "map_100_fieldop",
+                "map_64_fieldop",
+                "map_33_fieldop",
+            }:
+                print(f"Skipping `LoopBlocking` for '{sdfg.name}' for map '{outer_entry.label}'")
+                return False
+            print(f"Doing `LoopBlocking` for '{sdfg.name}' for map '{outer_entry.label}'")
 
         map_params: list[str] = outer_entry.map.params
         map_range: dace_subsets.Range = outer_entry.map.range

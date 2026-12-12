@@ -148,10 +148,9 @@ def gt_auto_optimize(
     gpu: bool,
     unit_strides_kind: Optional[gtx_common.DimensionKind] = None,
     transient_memory_mode: TransientMemoryMode = TransientMemoryMode.POOL,
-    # gpu_block_size: Optional[Sequence[int | str] | str] = (32, 8, 1),
-    gpu_block_size: Optional[Sequence[int | str] | str] = (61, 1, 1),
+    gpu_block_size: Optional[Sequence[int | str] | str] = (32, 8, 1),
     gpu_block_size_1d: Optional[Sequence[int | str] | str] = (64, 1, 1),
-    gpu_block_size_2d: Optional[Sequence[int | str] | str] = (64, 1, 1),
+    gpu_block_size_2d: Optional[Sequence[int | str] | str] = None,
     gpu_block_size_3d: Optional[Sequence[int | str] | str] = None,
     gpu_maxnreg: Optional[int] = None,
     blocking_dims: Optional[Sequence[gtx_common.Dimension]] = None,
@@ -1399,37 +1398,17 @@ def _gt_auto_configure_maps_and_strides(
         #   because of its current state, this should not happen, but we have to look
         #   into it.
 
-        if sdfg.name == "compute_velocity_advection_in_corrector_step":
-            # breakpoint()
-            # doesn't seem to work
-            gpu_block_size_spec = dict(
-                block_size_1d=(64, 1, 1),
-                block_size_2d=(64, 1, 1),
-                block_size_3d=(64, 1, 1),
-            )
-            gtx_transformations.gt_gpu_transformation(
-                sdfg,
-                gpu_block_size=(64, 1, 1),
-                gpu_launch_bounds=gpu_launch_bounds,
-                gpu_launch_factor=gpu_launch_factor,
-                gpu_block_size_spec=gpu_block_size_spec,
-                gpu_maxnreg=gpu_maxnreg,
-                validate=False,
-                validate_all=validate_all,
-                try_removing_trivial_maps=True,
-            )
-        else:
-            gtx_transformations.gt_gpu_transformation(
-                sdfg,
-                gpu_block_size=gpu_block_size,
-                gpu_launch_bounds=gpu_launch_bounds,
-                gpu_launch_factor=gpu_launch_factor,
-                gpu_block_size_spec=gpu_block_size_spec,
-                gpu_maxnreg=gpu_maxnreg,
-                validate=False,
-                validate_all=validate_all,
-                try_removing_trivial_maps=True,
-            )
+        gtx_transformations.gt_gpu_transformation(
+            sdfg,
+            gpu_block_size=gpu_block_size,
+            gpu_launch_bounds=gpu_launch_bounds,
+            gpu_launch_factor=gpu_launch_factor,
+            gpu_block_size_spec=gpu_block_size_spec,
+            gpu_maxnreg=gpu_maxnreg,
+            validate=False,
+            validate_all=validate_all,
+            try_removing_trivial_maps=True,
+        )
         if GT4PyAutoOptHook.AfterToGPU in optimization_hooks:
             optimization_hooks[GT4PyAutoOptHook.AfterToGPU](sdfg)  # type: ignore[call-arg]
 

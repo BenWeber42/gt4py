@@ -418,19 +418,20 @@ def gt_set_gpu_blocksize(
                 continue
             candidate = {GPUSetBlockSize.map_entry: node}
 
-            if node.label.startswith("map_64_fieldop"):
-                # kwargs = dict()
-                kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
-                kwargs["maxnreg"] = 128
-            elif node.label.startswith("map_100_fieldop"):
-                # kwargs = dict()
-                kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
-            # elif node.label.startswith("map_33_fieldop"):
-            #     # kwargs = dict()
-            #     kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
-            else:
-                # kwargs = dict()
-                kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (32, 8, 1)
+            if sdfg.name == "compute_velocity_advection_in_corrector_step":
+                if node.label.startswith("map_64_fieldop"):
+                    # kwargs = dict()
+                    kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
+                    kwargs["maxnreg"] = 128
+                elif node.label.startswith("map_100_fieldop"):
+                    # kwargs = dict()
+                    kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
+                # elif node.label.startswith("map_33_fieldop"):
+                #     # kwargs = dict()
+                #     kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (256, 1, 1)
+                # else:
+                #     # kwargs = dict()
+                #     kwargs["block_size_1d"] = kwargs["block_size_2d"] = kwargs["block_size_3d"] = (32, 8, 1)
 
             setter = GPUSetBlockSize(**kwargs)
             setter.setup_match(
